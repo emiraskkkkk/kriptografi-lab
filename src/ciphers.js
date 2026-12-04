@@ -138,6 +138,27 @@ const CipherLab = (() => {
     for (let a = 0; a < size; a++) for (let b = 0; b < size; b++) {
       pairs[a * size + b] = Math.log((pairs[a * size + b] + 24 * probability[b]) / (counts[a] + 24));
     }
+    const vowel = Array.from(alphabet, c => Number('AEIİOÖUÜ'.includes(c)));
+    const shapes = new Float64Array(16).fill(1);
+    const shapeContexts = new Float64Array(8).fill(2);
+    let shape = 0;
+    for (const c of stream) {
+      shape = ((shape << 1) | vowel[c]) & 15;
+      shapes[shape]++;
+      shapeContexts[shape >> 1]++;
+    }
+    for (let i = 0; i < shapes.length; i++) shapes[i] = Math.log(shapes[i] / shapeContexts[i >> 1]);
+    const triples = new Float64Array(size ** 3);
+    const contexts = new Uint32Array(size ** 2);
+    for (let i = 2; i < stream.length; i++) {
+      const context = stream[i - 2] * size + stream[i - 1];
+      triples[context * size + stream[i]]++;
+      contexts[context]++;
+    }
+    for (let i = 0; i < triples.length; i++) {
+      const backoff = Math.exp(pairs[i % (size * size)]);
+      triples[i] = Math.log((triples[i] + 6 * backoff) / (contexts[Math.floor(i / size)] + 6));
+    }
     // Aho–Corasick counts overlapping common words in an unspaced stream.
     const node = () => ({ next: new Int32Array(size), fail: 0, weight: 0, hits: 0 });
     const nodes = [node()];
@@ -170,7 +191,7 @@ const CipherLab = (() => {
     }
     const transitions = new Int32Array(nodes.length * size);
     nodes.forEach((item, i) => transitions.set(item.next, i * size));
-    model = { pairs, transitions, weights: nodes.map(x => x.weight), hits: nodes.map(x => x.hits), dictionary };
+    model = { pairs, triples, vowel, shapes, transitions, weights: nodes.map(x => x.weight), hits: nodes.map(x => x.hits), dictionary };
     return model;
   }
 
@@ -226,6 +247,38 @@ const CipherLab = (() => {
     return variance > 0 ? (matches - comparisons * rate) / Math.sqrt(variance) : 0;
   }
 
+  // Pool positions with similar ciphertext histograms. A nearly repeated
+  // key may share most columns while one column uses a different alphabet.
+  function columnEvidence(codes, period) {
+    const groups = Array.from({ length: period }, () => new Uint32Array(size));
+    for (let i = 0; i < codes.length; i++) groups[i % period][codes[i]]++;
+    // Dirichlet-multinomial evidence for the ordered observations.
+    const mass = 24;
+    function evidence(counts) {
+      let n = 0, score = 0;
+      for (const count of counts.slice().sort()) {
+        for (let j = 0; j < count; j++) score += Math.log((mass / size + j) / (mass + n++));
+      }
+      return score;
+    }
+    const values = groups.map(evidence);
+    while (groups.length > 1) {
+      let best = null;
+      for (let i = 0; i < groups.length; i++) for (let j = 0; j < i; j++) {
+        const pooled = groups[i].map((count, c) => count + groups[j][c]);
+        const value = evidence(pooled);
+        const gain = value - values[i] - values[j];
+        if (gain > 0 && (!best || gain > best.gain)) best = { i, j, pooled, gain, value };
+      }
+      if (!best) break;
+      groups[best.j] = best.pooled;
+      values[best.j] = best.value;
+      groups.splice(best.i, 1);
+      values.splice(best.i, 1);
+    }
+    return values.reduce((sum, score) => sum + score, 0) - 0.5 * period * Math.log(groups.length);
+  }
+
   function estimatePeriod(codes) {
     const bigrams = new Uint16Array(codes.length - 1);
     for (let i = 0; i < bigrams.length; i++) bigrams[i] = codes[i] * size + codes[i + 1];
@@ -249,9 +302,65 @@ const CipherLab = (() => {
       periods.push({ period, matches, comparisons, coincidence: matches / comparisons,
         ic: letters.matches / letters.comparisons, score });
     }
+    if (codes.length >= 80 && allLetters.matches && allLetters.matches < allLetters.comparisons) {
+      const evidence = periods.map(row => columnEvidence(codes.subarray(0, 2400), row.period));
+      const baseline = Math.max(...evidence);
+      for (let i = 0; i < periods.length; i++) {
+        periods[i].score = Math.log1p(Math.max(0, periods[i].score)) + evidence[i] - baseline - 0.25 * Math.log(periods[i].period);
+      }
+    }
     // Ascending order makes an exact tie resolve to the shorter period.
     const best = periods.reduce((best, row) => row.score > best.score ? row : best);
     return { estimatedPeriod: best.period, periods };
+  }
+
+  // Adjacent plaintext letters connect successive key positions, including
+  // the last and first. Find the best cycle for the Turkish bigram model.
+  function bigramSeed(sample, period, choices, language) {
+    const edges = choices.map((left, j) => {
+      const right = choices[(j + 1) % period];
+      const scores = new Float64Array(left.length * right.length);
+      for (let pos = j; pos + 1 < sample.length; pos += period) {
+        for (let a = 0; a < left.length; a++) {
+          const previous = mod(sample[pos] - left[a].k);
+          for (let b = 0; b < right.length; b++) {
+            const next = mod(sample[pos + 1] - right[b].k);
+            scores[a * right.length + b] += language.pairs[previous * size + next]
+              - 0.45 * logFrequency[next];
+          }
+        }
+      }
+      return scores;
+    });
+    let bestScore = -Infinity, bestKey;
+    const width = choices[0].length;
+    for (let start = 0; start < width; start++) {
+      let scores = new Float64Array(width).fill(-Infinity);
+      scores[start] = 0;
+      const parents = [];
+      for (let j = 1; j < period; j++) {
+        const next = new Float64Array(width).fill(-Infinity);
+        const back = new Uint8Array(width);
+        for (let b = 0; b < width; b++) for (let a = 0; a < width; a++) {
+          const value = scores[a] + edges[j - 1][a * width + b];
+          if (value > next[b]) { next[b] = value; back[b] = a; }
+        }
+        parents[j] = back;
+        scores = next;
+      }
+      for (let end = 0; end < width; end++) {
+        const value = scores[end] + edges[period - 1][end * width + start];
+        if (value <= bestScore) continue;
+        bestScore = value;
+        bestKey = new Array(period);
+        let at = end;
+        for (let j = period - 1; j >= 0; j--) {
+          bestKey[j] = choices[j][at].k;
+          if (j) at = parents[j][at];
+        }
+      }
+    }
+    return bestKey;
   }
 
   function recoverKeywords(codes, period, language) {
@@ -268,36 +377,54 @@ const CipherLab = (() => {
       }
       return options.sort((a, b) => b.score - a.score).slice(0, shiftsPerColumn);
     });
-    const key = choices.map(list => list[0].k);
+    let key;
     const sample = codes.subarray(0, 1600);
     const buffer = new Uint8Array(sample.length);
     function decode(input, shifts, output) {
       for (let i = 0; i < input.length; i++) output[i] = (input[i] - shifts[i % period] + size) % size;
     }
     const examined = new Map();
+    function evaluateKeyword(plain) {
+      const result = evaluate(plain, language);
+      let adjustment = 0;
+      let shape = language.vowel[plain[0]] * 2 + language.vowel[plain[1]];
+      for (let i = 2; i < plain.length; i++) {
+        const context = plain[i - 2] * size + plain[i - 1];
+        const c = plain[i];
+        shape = ((shape << 1) | language.vowel[c]) & 15;
+        adjustment += 0.45 * (language.triples[context * size + c] - logFrequency[c]);
+        if (i >= 3) adjustment += language.shapes[shape];
+      }
+      result.score += 0.85 * adjustment / plain.length;
+      return result;
+    }
     function scoreKey() {
       const word = key.map(k => alphabet[k]).join('');
       if (!examined.has(word)) {
         decode(sample, key, buffer);
-        examined.set(word, { key: { word }, ...evaluate(buffer, language) });
+        examined.set(word, { key: { word }, ...evaluateKeyword(buffer) });
       }
       return examined.get(word).score;
     }
     // Nearby frequency fits can be separated using adjacent letters and words.
-    for (let pass = 0; pass < 3; pass++) {
-      let changed = false;
-      for (let j = 0; j < key.length; j++) {
-        const previous = key[j];
-        let best = previous, bestScore = -Infinity;
-        for (const option of choices[j]) {
-          key[j] = option.k;
-          const score = scoreKey();
-          if (score > bestScore) { best = key[j]; bestScore = score; }
+    for (const seed of [choices.map(list => list[0].k), bigramSeed(sample, period, choices, language)]) {
+      key = seed;
+      scoreKey();
+      for (let pass = 0; pass < 3; pass++) {
+        let changed = false;
+        for (let j = 0; j < key.length; j++) {
+          const previous = key[j];
+          let best = previous, bestScore = -Infinity;
+          for (const option of choices[j]) {
+            key[j] = option.k;
+            const score = scoreKey();
+            if (score > bestScore) { best = key[j]; bestScore = score; }
+          }
+          key[j] = best;
+          if (best !== previous) changed = true;
         }
-        key[j] = best;
-        if (best !== previous) changed = true;
+        if (!changed) break;
       }
-      if (!changed) break;
     }
     const byScore = (left, right) => right.score - left.score;
     const candidates = Array.from(examined.values()).sort(byScore).slice(0, 5);
@@ -305,7 +432,7 @@ const CipherLab = (() => {
       const full = new Uint8Array(codes.length);
       for (const candidate of candidates) {
         decode(codes, indices(candidate.key.word), full);
-        Object.assign(candidate, evaluate(full, language));
+        Object.assign(candidate, evaluateKeyword(full));
       }
       candidates.sort(byScore);
     }
