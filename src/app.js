@@ -21,7 +21,7 @@
       name: 'Vigenere', defaults: { word: 'KALEM' },
       note: 'Anahtar kelime metin boyunca tekrarlanır. Her harf, karşısına gelen anahtar harfinin sıra numarası kadar kaydırılır.',
       reverseNote: 'Anahtar kelime tekrarlanır. Her şifreli harften o konumdaki anahtar harfinin sıra numarası çıkarılır.',
-      crackNote: '2–8 kaydırmada çakışmalar sayılır. Olası uzunluklar için sütunlardaki harf sıklıkları karşılaştırılır ve aday metinler Türkçe uyumuna göre sıralanır.',
+      crackNote: 'Önce şifreli metin 2–8 konum kaydırılır ve eşleşmelerden anahtar uzunluğu tahmin edilir. Sonra metin bu uzunluğa göre sütunlara ayrılır. Her sütundaki harf sıklıklarından bir anahtar harfi aranır.',
       formulas: ['yᵢ = (xᵢ + kᵢ) mod 29', 'xᵢ = (yᵢ − kᵢ) mod 29', '2 ≤ uzunluk ≤ 8']
     }
   };
@@ -172,10 +172,16 @@
     const guess = analysis.candidates[selected];
     const items = CipherLab.wordHits(output);
     const matched = items.length ? items.map(item => item.word + ' × ' + formatNumber(item.count)).join(' · ') : 'Sözlükteki kelimelerle eşleşme bulunamadı.';
-    const detail = analysis.periods ? key.word.length + ' harf' : formatNumber(analysis.tested) + ' anahtar denendi';
-    let html = '<div class="analysis-key"><h3>Tahmini anahtar</h3><code>' + keyDisplay(key) + '</code><small>' + detail + '</small></div>';
-    html += '<p class="analysis-caption">' + (output.length < (analysis.periods ? 150 : 45)
-      ? 'Metin kısa olduğu için birkaç anahtar benzer sonuç verebilir.' : 'Adaylar Türkçeye uygunluklarına göre sıralanır.') + '</p>';
+    const count = analysis.periods ? '' : '<small>' + formatNumber(analysis.tested) + ' anahtar denendi</small>';
+    let html = analysis.periods ? '<div class="analysis-key"><h3>Tahmini anahtar uzunluğu</h3><strong>' + analysis.estimatedPeriod + ' harf</strong></div>' : '';
+    html += '<div class="analysis-key"><h3>Tahmini anahtar</h3><code>' + keyDisplay(key) + '</code>' + count + '</div>';
+    let caption = 'Adaylar Türkçeye uygunluklarına göre sıralanır.';
+    if (analysis.periods?.some(row => row.matches === row.comparisons && output.length >= 3 * row.period)) {
+      caption = 'Şifreli metin aynı kısa diziyi tekrarlıyor. Bu metinden anahtarı güvenilir biçimde ayırt etmek güçtür.';
+    } else if (output.length < (analysis.periods ? 150 : 45)) {
+      caption = 'Metin kısa olduğu için birkaç anahtar benzer sonuç verebilir.';
+    }
+    html += '<p class="analysis-caption">' + caption + '</p>';
     html += '<details class="analysis-details" data-section="candidates"><summary>Anahtar adayları (' + analysis.candidates.length + ')</summary><ol class="candidate-list">';
     analysis.candidates.forEach((candidate, i) => {
       const preview = CipherLab.transform(algorithm, 'desifreleme', result.input.slice(0, 32), candidate.key);
@@ -183,13 +189,14 @@
     });
     html += '</ol><p class="analysis-caption">Seçili adayda ' + formatNumber(guess.matches) + ' kelime eşleşmesi bulundu. ' + matched + '</p></details>';
     if (analysis.periods) {
-      html += '<details class="analysis-details" data-section="periods"><summary>Kaydırma ve frekans analizi</summary><table class="analysis-table"><thead><tr><th>Kaydırma</th><th>Eşleşme</th><th>Oran</th><th>Çakışma indisi</th></tr></thead><tbody>';
+      html += '<details class="analysis-details" data-section="periods"><summary>Kaydırma ve frekans analizi</summary><table class="analysis-table"><thead><tr><th>Kaydırma</th><th>Eşleşme</th><th>Oran</th><th>Çakışma indisi</th><th>Puan</th></tr></thead><tbody>';
+      const pct = value => '%' + (value * 100).toFixed(1).replace('.', ',');
       for (const row of analysis.periods) {
-        const pct = value => '%' + (value * 100).toFixed(1).replace('.', ',');
-        html += '<tr' + (row.period === key.word.length ? ' class="picked"' : '') + '><td>' + row.period + '</td><td>' + formatNumber(row.matches) + ' / ' + formatNumber(row.comparisons) + '</td><td>' + pct(row.coincidence) + '</td><td>' + pct(row.ic) + '</td></tr>';
+        const isChosen = row.period === analysis.estimatedPeriod;
+        html += '<tr' + (isChosen ? ' class="picked"' : '') + '><td>' + row.period + (isChosen ? '<span class="sr-only"> seçilen uzunluk</span>' : '') + '</td><td>' + formatNumber(row.matches) + ' / ' + formatNumber(row.comparisons) + '</td><td>' + pct(row.coincidence) + '</td><td>' + pct(row.ic) + '</td><td>' + row.score.toLocaleString('tr-TR', { maximumFractionDigits: 2 }) + '</td></tr>';
       }
       const shifts = Array.from(key.word, ch => ch + ' (+' + CipherLab.alphabet.indexOf(ch) + ')').join(' · ');
-      html += '</tbody></table><p class="analysis-caption">Çakışma indisi, aynı anahtar konumuna düşen harf çiftlerinin eşleşme oranıdır. Her sütunun harf sıklığı 29 olası kaydırma için karşılaştırılır.</p><p class="analysis-caption"><strong>Sütun anahtarları</strong><br>' + shifts + '</p><a class="source-link" href="https://ninova.itu.edu.tr/tr/dersler/fen-bilimleri-enstitusu/2216/blg-520e/ekkaynaklar?g3452487=#page=3" target="_blank" rel="noopener noreferrer">Türkçe harf sıklıkları · Dalkılıç ve Dalkılıç, Tablo 1</a></details>';
+      html += '</tbody></table><p class="analysis-caption">Çakışma indisi, aynı sütuna düşen harflerin eşleşme oranıdır. Puan, kaydırmadaki eşleşmelerle birlikte aynı sütunda tekrarlanan harflere ve ikili harf dizilerine dayanır. En yüksek puanlı uzunluk seçilir. Ardından her sütunda 29 olası kaydırma Türkçe harf sıklıklarıyla karşılaştırılır.</p><p class="analysis-caption"><strong>Sütun anahtarları</strong><br>' + shifts + '</p><a class="source-link" href="https://ninova.itu.edu.tr/tr/dersler/fen-bilimleri-enstitusu/2216/blg-520e/ekkaynaklar?g3452487=#page=3" target="_blank" rel="noopener noreferrer">Türkçe harf sıklıkları · Dalkılıç ve Dalkılıç, Tablo 1</a></details>';
     }
     return html;
   }

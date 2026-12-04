@@ -205,43 +205,83 @@ const CipherLab = (() => {
     return { tested: candidates.length, candidates: candidates.slice(0, 5) };
   }
 
-  function periodEvidence(codes, period) {
-    const columns = Array.from({ length: period }, () => new Uint32Array(size));
+  // Count identical symbols whose positions differ by a multiple of the period.
+  // A symbol can be either a letter or a pair of consecutive letters.
+  function alignedPairs(symbols, symbolCount, period) {
+    const counts = new Uint32Array(period * symbolCount);
     let matches = 0;
-    for (let i = 0; i < codes.length; i++) {
-      columns[i % period][codes[i]]++;
-      if (i >= period && codes[i] === codes[i - period]) matches++;
+    for (let i = 0; i < symbols.length; i++) {
+      const slot = (i % period) * symbolCount + symbols[i];
+      matches += counts[slot];
+      counts[slot]++;
     }
-    let samePairs = 0, allPairs = 0;
-    for (const column of columns) {
-      let length = 0;
-      for (const count of column) {
-        samePairs += count * (count - 1);
-        length += count;
-      }
-      allPairs += length * (length - 1);
-    }
-    const comparisons = codes.length - period;
-    const coincidence = matches / comparisons;
-    const ic = allPairs ? samePairs / allPairs : 0;
-    return { period, columns, matches, comparisons, coincidence, ic, evidence: coincidence + 2 * ic };
+    const height = Math.floor(symbols.length / period);
+    const comparisons = period * height * (height - 1) / 2 + (symbols.length % period) * height;
+    return { matches, comparisons };
   }
 
-  function recoverKeyword(codes, row, language) {
-    const choices = row.columns.map(column => {
+  function excessMatches(matches, comparisons, baseline) {
+    const rate = baseline.matches / baseline.comparisons;
+    const variance = comparisons * rate * (1 - rate) * (1 - comparisons / baseline.comparisons);
+    return variance > 0 ? (matches - comparisons * rate) / Math.sqrt(variance) : 0;
+  }
+
+  function estimatePeriod(codes) {
+    const bigrams = new Uint16Array(codes.length - 1);
+    for (let i = 0; i < bigrams.length; i++) bigrams[i] = codes[i] * size + codes[i + 1];
+    const allLetters = alignedPairs(codes, size, 1);
+    const allBigrams = alignedPairs(bigrams, size * size, 1);
+    const periods = [];
+    for (let period = 2; period <= 8; period++) {
+      let matches = 0;
+      for (let i = period; i < codes.length; i++) {
+        if (codes[i] === codes[i - period]) matches++;
+      }
+      const comparisons = codes.length - period;
+      const letters = alignedPairs(codes, size, period);
+      const pairs = alignedPairs(bigrams, size * size, period);
+      // Compare repeats to their background rate in this ciphertext. Weight the
+      // direct lag by its sample size and count two letters for a matching bigram.
+      const direct = excessMatches(matches, comparisons, allLetters);
+      const score = direct * Math.sqrt(comparisons / letters.comparisons)
+        + excessMatches(letters.matches, letters.comparisons, allLetters)
+        + 2 * excessMatches(pairs.matches, pairs.comparisons, allBigrams);
+      periods.push({ period, matches, comparisons, coincidence: matches / comparisons,
+        ic: letters.matches / letters.comparisons, score });
+    }
+    // Ascending order makes an exact tie resolve to the shorter period.
+    const best = periods.reduce((best, row) => row.score > best.score ? row : best);
+    return { estimatedPeriod: best.period, periods };
+  }
+
+  function recoverKeywords(codes, period, language) {
+    const columns = Array.from({ length: period }, () => new Uint32Array(size));
+    for (let i = 0; i < codes.length; i++) columns[i % period][codes[i]]++;
+    // Sparse columns cannot reliably rule out a shift from letter counts alone.
+    const shiftsPerColumn = codes.length < size * period ? size : 5;
+    const choices = columns.map(column => {
       const options = [];
       for (let k = 0; k < size; k++) {
         let score = 0;
         for (let c = 0; c < size; c++) score += column[c] * logFrequency[mod(c - k)];
         options.push({ k, score });
       }
-      return options.sort((a, b) => b.score - a.score);
+      return options.sort((a, b) => b.score - a.score).slice(0, shiftsPerColumn);
     });
     const key = choices.map(list => list[0].k);
     const sample = codes.subarray(0, 1600);
     const buffer = new Uint8Array(sample.length);
-    function decode(input, output) {
-      for (let i = 0; i < input.length; i++) output[i] = (input[i] - key[i % key.length] + size) % size;
+    function decode(input, shifts, output) {
+      for (let i = 0; i < input.length; i++) output[i] = (input[i] - shifts[i % period] + size) % size;
+    }
+    const examined = new Map();
+    function scoreKey() {
+      const word = key.map(k => alphabet[k]).join('');
+      if (!examined.has(word)) {
+        decode(sample, key, buffer);
+        examined.set(word, { key: { word }, ...evaluate(buffer, language) });
+      }
+      return examined.get(word).score;
     }
     // Nearby frequency fits can be separated using adjacent letters and words.
     for (let pass = 0; pass < 3; pass++) {
@@ -249,10 +289,9 @@ const CipherLab = (() => {
       for (let j = 0; j < key.length; j++) {
         const previous = key[j];
         let best = previous, bestScore = -Infinity;
-        for (const option of choices[j].slice(0, 5)) {
+        for (const option of choices[j]) {
           key[j] = option.k;
-          decode(sample, buffer);
-          const { score } = evaluate(buffer, language);
+          const score = scoreKey();
           if (score > bestScore) { best = key[j]; bestScore = score; }
         }
         key[j] = best;
@@ -260,39 +299,27 @@ const CipherLab = (() => {
       }
       if (!changed) break;
     }
-    const full = new Uint8Array(codes.length);
-    decode(codes, full);
-    const fit = evaluate(full, language);
-    const word = key.map(k => alphabet[k]).join('');
-    // An exactly repeated key has the same plaintext. Prefer its shortest
-    // equivalent length in the requested 2–8 search range.
-    let period = row.period;
-    for (let p = 2; p < word.length; p++) {
-      if (word.length % p === 0 && word.slice(0, p).repeat(word.length / p) === word) { period = p; break; }
+    const byScore = (left, right) => right.score - left.score;
+    const candidates = Array.from(examined.values()).sort(byScore).slice(0, 5);
+    if (sample.length < codes.length) {
+      const full = new Uint8Array(codes.length);
+      for (const candidate of candidates) {
+        decode(codes, indices(candidate.key.word), full);
+        Object.assign(candidate, evaluate(full, language));
+      }
+      candidates.sort(byScore);
     }
-    const complexity = period * Math.log(size) / codes.length;
-    return { key: { word: word.slice(0, period) }, score: fit.score - complexity, matches: fit.matches };
+    return candidates;
   }
 
   function crack(algorithm, text) {
     const clean = normalize(text);
     const codes = indices(clean);
-    const language = languageModel();
-    if (algorithm !== 'vigenere') return crackSubstitution(algorithm, codes, language);
+    if (algorithm !== 'vigenere') return crackSubstitution(algorithm, codes, languageModel());
     if (codes.length <= 8) invalid('text', 'Sekiz kaydırmanın tamamını karşılaştırmak için en az 9 harf girin. Daha uzun bir metin tahmini iyileştirir.');
-    const rows = [];
-    for (let p = 2; p <= 8; p++) rows.push(periodEvidence(codes, p));
-    const ranked = rows.slice().sort((a, b) => b.evidence - a.evidence);
-    const candidatesByWord = new Map();
-    for (const row of ranked) {
-      const result = recoverKeyword(codes, row, language);
-      const periodRow = rows[result.key.word.length - 2];
-      result.score += .8 * periodRow.evidence;
-      if (!candidatesByWord.has(result.key.word)) candidatesByWord.set(result.key.word, result);
-    }
-    const candidates = Array.from(candidatesByWord.values()).sort((a, b) => b.score - a.score);
-    return { tested: rows.length, candidates: candidates.slice(0, 5),
-      periods: rows.map(({ columns, evidence, ...visible }) => visible) };
+    const { estimatedPeriod, periods } = estimatePeriod(codes);
+    const candidates = recoverKeywords(codes, estimatedPeriod, languageModel());
+    return { tested: periods.length, estimatedPeriod, periods, candidates };
   }
 
   function wordHits(plain) {
