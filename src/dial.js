@@ -1,5 +1,3 @@
-/* A two-ring cipher disk. Each outer letter is paired with its actual output
-   on the inner ring. Vigenere displays the first position of the keyword. */
 const cipherDial = (() => {
   const canvas = document.getElementById('dial');
   const ctx = canvas.getContext('2d');
@@ -51,7 +49,6 @@ const cipherDial = (() => {
 
     ctx.translate(cx, cy);
     ctx.scale(radius / 150, radius / 150);
-    // Scribed guidelines extend beyond the physical edge of the disk.
     ctx.setLineDash([3, 5]);
     ring(162, '#acb99878', .65);
     line(-258, 0, 240, 0, '#b0c4ac69', .7);

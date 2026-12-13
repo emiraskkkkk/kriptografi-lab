@@ -1,4 +1,3 @@
-/* The same pure functions run in the page, the analysis worker and the checks. */
 const CipherLab = (() => {
   'use strict';
   const alphabet = 'ABCÇDEFGĞHIİJKLMNOÖPRSŞTUÜVYZ';
@@ -80,8 +79,6 @@ const CipherLab = (() => {
     return output.join('');
   }
 
-  // M. E. Dalkılıç and G. Dalkılıç, On the Cryptographic Patterns and
-  // Frequencies in Turkish Language, Table 1 (2002). Spaces excluded.
   const percentages = [
     11.82, 2.76, .97, 1.19, 4.63, 9.00, .43, 1.32, 1.07, 1.11, 5.12, 8.34, .03,
     4.70, 6.07, 3.71, 7.29, 2.47, .86, .84, 6.98, 3.03, 1.83, 3.27, 3.29, 1.97, 1.00, 3.42, 1.51
@@ -159,7 +156,6 @@ const CipherLab = (() => {
       const backoff = Math.exp(pairs[i % (size * size)]);
       triples[i] = Math.log((triples[i] + 6 * backoff) / (contexts[Math.floor(i / size)] + 6));
     }
-    // Aho–Corasick counts overlapping common words in an unspaced stream.
     const node = () => ({ next: new Int32Array(size), fail: 0, weight: 0, hits: 0 });
     const nodes = [node()];
     for (const word of dictionary) {
@@ -226,8 +222,6 @@ const CipherLab = (() => {
     return { tested: candidates.length, candidates: candidates.slice(0, 5) };
   }
 
-  // Count identical symbols whose positions differ by a multiple of the period.
-  // A symbol can be either a letter or a pair of consecutive letters.
   function alignedPairs(symbols, symbolCount, period) {
     const counts = new Uint32Array(period * symbolCount);
     let matches = 0;
@@ -247,12 +241,9 @@ const CipherLab = (() => {
     return variance > 0 ? (matches - comparisons * rate) / Math.sqrt(variance) : 0;
   }
 
-  // Pool positions with similar ciphertext histograms. A nearly repeated
-  // key may share most columns while one column uses a different alphabet.
   function columnEvidence(codes, period) {
     const groups = Array.from({ length: period }, () => new Uint32Array(size));
     for (let i = 0; i < codes.length; i++) groups[i % period][codes[i]]++;
-    // Dirichlet-multinomial evidence for the ordered observations.
     const mass = 24;
     function evidence(counts) {
       let n = 0, score = 0;
@@ -293,8 +284,6 @@ const CipherLab = (() => {
       const comparisons = codes.length - period;
       const letters = alignedPairs(codes, size, period);
       const pairs = alignedPairs(bigrams, size * size, period);
-      // Compare repeats to their background rate in this ciphertext. Weight the
-      // direct lag by its sample size and count two letters for a matching bigram.
       const direct = excessMatches(matches, comparisons, allLetters);
       const score = direct * Math.sqrt(comparisons / letters.comparisons)
         + excessMatches(letters.matches, letters.comparisons, allLetters)
@@ -309,13 +298,10 @@ const CipherLab = (() => {
         periods[i].score = Math.log1p(Math.max(0, periods[i].score)) + evidence[i] - baseline - 0.25 * Math.log(periods[i].period);
       }
     }
-    // Ascending order makes an exact tie resolve to the shorter period.
     const best = periods.reduce((best, row) => row.score > best.score ? row : best);
     return { estimatedPeriod: best.period, periods };
   }
 
-  // Adjacent plaintext letters connect successive key positions, including
-  // the last and first. Find the best cycle for the Turkish bigram model.
   function bigramSeed(sample, period, choices, language) {
     const edges = choices.map((left, j) => {
       const right = choices[(j + 1) % period];
@@ -366,7 +352,6 @@ const CipherLab = (() => {
   function recoverKeywords(codes, period, language) {
     const columns = Array.from({ length: period }, () => new Uint32Array(size));
     for (let i = 0; i < codes.length; i++) columns[i % period][codes[i]]++;
-    // Sparse columns cannot reliably rule out a shift from letter counts alone.
     const shiftsPerColumn = codes.length < size * period ? size : 5;
     const choices = columns.map(column => {
       const options = [];
@@ -406,7 +391,6 @@ const CipherLab = (() => {
       }
       return examined.get(word).score;
     }
-    // Nearby frequency fits can be separated using adjacent letters and words.
     for (const seed of [choices.map(list => list[0].k), bigramSeed(sample, period, choices, language)]) {
       key = seed;
       scoreKey();

@@ -4,12 +4,13 @@ const path = require('node:path');
 const src = path.join(__dirname, 'src');
 const read = file => fs.readFileSync(path.join(src, file), 'utf8');
 const font = fs.readFileSync(path.join(src, 'dm-sans-tr.woff')).toString('base64');
-const css = '/*\n' + read('FONT-LICENSE.txt') + '\n*/\n' + read('styles.css').replace('__DM_SANS__', () => font);
+const css = read('styles.css').replace('__DM_SANS__', () => font);
 const components = {
-  '/* APP_STYLES */': css,
-  '/* CIPHER_LIBRARY */': read('ciphers.js'),
-  '/* DIAL_SCRIPT */': read('dial.js'),
-  '/* APP_SCRIPT */': read('app.js')
+  '__FONT_LICENSE__': read('FONT-LICENSE.txt').replaceAll('&', '&amp;').replaceAll('<', '&lt;'),
+  '__APP_STYLES__': css,
+  '__CIPHER_LIBRARY__': read('ciphers.js'),
+  '__DIAL_SCRIPT__': read('dial.js'),
+  '__APP_SCRIPT__': read('app.js')
 };
 let page = read('index.html');
 for (const [marker, content] of Object.entries(components)) {

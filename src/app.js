@@ -107,7 +107,7 @@
         const dialKey = algorithm === 'vigenere' ? { word: key.word[0] } : key;
         mapping = CipherLab.transform(algorithm, isEncrypt() ? 'sifreleme' : 'desifreleme', CipherLab.alphabet, dialKey);
       }
-    } catch { /* A partially edited key has no current mapping. */ }
+    } catch {}
     cipherDial.set(mapping);
     const cells = $('alphabet-ribbon').children;
     for (let i = 0; i < cells.length; i++) {
@@ -357,7 +357,7 @@
     try { await navigator.clipboard.writeText(result.output); copied = true; } catch {
       const selection = window.getSelection(), range = document.createRange();
       range.selectNodeContents($('output')); selection.removeAllRanges(); selection.addRange(range);
-      try { copied = document.execCommand('copy'); } catch { /* Keep text selected for manual copy. */ }
+      try { copied = document.execCommand('copy'); } catch {}
       if (copied) selection.removeAllRanges();
     }
     if (current.result !== result) return;
